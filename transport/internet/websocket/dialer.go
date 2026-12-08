@@ -73,34 +73,49 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 		protocol = "wss"
 		tlsConfig := tConfig.GetTLSConfig(tls.WithDestination(dest), tls.WithNextProto("http/1.1"))
 		dialer.TLSClientConfig = tlsConfig
-		if fingerprint := tls.GetFingerprint(tConfig.Fingerprint); fingerprint != nil {
-			dialer.NetDialTLSContext = func(_ context.Context, _, addr string) (net.Conn, error) {
-				// Like the NetDial in the dialer
-				var pconn net.Conn
-				var err error
-				if streamSettings.FinalMask != nil {
-					pconn, err = streamSettings.FinalMask.DialTCP(ctx, dest)
-				} else {
-					pconn, err = internet.DialSystem(ctx, dest, streamSettings.SocketSettings)
-				}
-				if err != nil {
-					return nil, errors.New("failed to dial to dest").Base(err)
-				}
+		fingerprint := tls.GetFingerprint(tConfig.Fingerprint)
 
-				// TLS and apply the handshake
-				cn := tls.UClient(pconn, tlsConfig, fingerprint).(*tls.UConn)
+		// The warm pool finishes the handshake on the connections it parks, so
+		// a request only pays for the HTTP upgrade. Connections are only shared
+		// within one TLS configuration.
+		warmKey := tls.ConfigPoolKey(tConfig)
+		warm := func(ctx context.Context, conn net.Conn) (net.Conn, error) {
+			if fingerprint != nil {
+				cn := tls.UClient(conn, tlsConfig, fingerprint).(*tls.UConn)
 				if err := cn.WebsocketHandshakeContext(ctx); err != nil {
-					errors.LogErrorInner(ctx, err, "failed to dial to "+addr)
+					conn.Close()
+					errors.LogErrorInner(ctx, err, "failed to dial to "+dest.NetAddr())
 					return nil, err
 				}
 				if !tlsConfig.InsecureSkipVerify {
 					if err := cn.VerifyHostname(tlsConfig.ServerName); err != nil {
-						errors.LogErrorInner(ctx, err, "failed to dial to "+addr)
+						conn.Close()
+						errors.LogErrorInner(ctx, err, "failed to dial to "+dest.NetAddr())
 						return nil, err
 					}
 				}
 				return cn, nil
 			}
+			cn := tls.Client(conn, tlsConfig).(*tls.Conn)
+			if err := cn.HandshakeContext(ctx); err != nil {
+				conn.Close()
+				errors.LogErrorInner(ctx, err, "failed to dial to "+dest.NetAddr())
+				return nil, err
+			}
+			return cn, nil
+		}
+
+		// gorilla reuses the connection returned here as is, so the handshake
+		// must already be complete when it comes back.
+		dialer.NetDialTLSContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			if streamSettings.FinalMask != nil {
+				pconn, err := streamSettings.FinalMask.DialTCP(ctx, dest)
+				if err != nil {
+					return nil, errors.New("failed to dial to dest").Base(err)
+				}
+				return warm(ctx, pconn)
+			}
+			return internet.DialSystem(internet.WithTCPPoolHandshake(ctx, warmKey, warm), dest, streamSettings.SocketSettings)
 		}
 	}
 

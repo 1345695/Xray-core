@@ -3,7 +3,10 @@ package tls
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
+	"fmt"
 	"math/big"
 	"slices"
 	"sync/atomic"
@@ -13,6 +16,7 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/utils"
+	"google.golang.org/protobuf/proto"
 )
 
 type Interface interface {
@@ -257,6 +261,53 @@ func GetFingerprint(name string) (fingerprint *utls.ClientHelloID) {
 		return
 	}
 	return
+}
+
+// ConfigPoolKey returns a stable identifier of a TLS configuration. Connections
+// whose handshake finished under one configuration must not be handed to a
+// client using another one, so the warm pool keys them by this value.
+func ConfigPoolKey(config *Config) string {
+	if config == nil {
+		return ""
+	}
+	raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(config)
+	if err != nil {
+		// Cannot fingerprint the message: fall back to the instance identity,
+		// which still keeps different configurations apart.
+		return fmt.Sprintf("ptr:%p", config)
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:8])
+}
+
+// ClientHandshake returns a function that completes a TLS client handshake on
+// a connection that was dialed ahead of time, using the fingerprint and ALPN
+// settings of config. It is what the connection pool runs on pre-dialed
+// connections so a request does not wait for the handshake.
+func ClientHandshake(config *Config, tlsConfig *tls.Config) func(context.Context, net.Conn) (net.Conn, error) {
+	fingerprint := GetFingerprint(config.Fingerprint)
+	return func(ctx context.Context, conn net.Conn) (net.Conn, error) {
+		var handshaken net.Conn
+		var err error
+		if fingerprint != nil {
+			cn := UClient(conn, tlsConfig, fingerprint)
+			if len(tlsConfig.NextProtos) == 1 && tlsConfig.NextProtos[0] == "http/1.1" { // allow manually specify
+				err = cn.(*UConn).WebsocketHandshakeContext(ctx)
+			} else {
+				err = cn.(*UConn).HandshakeContext(ctx)
+			}
+			handshaken = cn
+		} else {
+			cn := Client(conn, tlsConfig)
+			err = cn.(*Conn).HandshakeContext(ctx)
+			handshaken = cn
+		}
+		if err != nil {
+			conn.Close()
+			return nil, err
+		}
+		return handshaken, nil
+	}
 }
 
 var PresetFingerprints = map[string]*utls.ClientHelloID{

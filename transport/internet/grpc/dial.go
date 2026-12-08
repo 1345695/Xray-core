@@ -123,24 +123,29 @@ func getGrpcClient(ctx context.Context, dest net.Destination, streamSettings *in
 			gctx = session.ContextWithOutbounds(gctx, session.OutboundsFromContext(ctx))
 			gctx = session.ContextWithTimeoutOnly(gctx, true)
 
+			destTCP := net.TCPDestination(address, port)
+			var warm func(context.Context, net.Conn) (net.Conn, error)
+			warmKey := ""
+			if tlsConfig != nil {
+				config := tlsConfig.GetTLSConfig(tls.WithDestination(dest))
+				warm = tls.ClientHandshake(tlsConfig, config)
+				warmKey = tls.ConfigPoolKey(tlsConfig) + "|grpc"
+			}
+
 			var c net.Conn
 			if streamSettings.FinalMask != nil {
-				c, err = streamSettings.FinalMask.DialTCP(gctx, net.TCPDestination(address, port))
+				c, err = streamSettings.FinalMask.DialTCP(gctx, destTCP)
+				if err == nil && warm != nil {
+					c, err = warm(gctx, c)
+				}
 			} else {
-				c, err = internet.DialSystem(gctx, net.TCPDestination(address, port), streamSettings.SocketSettings)
+				if warm != nil {
+					gctx = internet.WithTCPPoolHandshake(gctx, warmKey, warm)
+				}
+				c, err = internet.DialSystem(gctx, destTCP, streamSettings.SocketSettings)
 			}
-			if err == nil {
-				if tlsConfig != nil {
-					config := tlsConfig.GetTLSConfig(tls.WithDestination(dest))
-					if fingerprint := tls.GetFingerprint(tlsConfig.Fingerprint); fingerprint != nil {
-						return tls.UClient(c, config, fingerprint), nil
-					} else { // Fallback to normal gRPC TLS
-						return tls.Client(c, config), nil
-					}
-				}
-				if realityConfig != nil {
-					return reality.UClient(c, realityConfig, gctx, dest)
-				}
+			if err == nil && realityConfig != nil {
+				return reality.UClient(c, realityConfig, gctx, dest)
 			}
 			return c, err
 		}),

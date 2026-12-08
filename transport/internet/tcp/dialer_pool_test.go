@@ -1,0 +1,129 @@
+package tcp
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"io"
+	"math/big"
+	stdnet "net"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/transport/internet"
+	itls "github.com/xtls/xray-core/transport/internet/tls"
+)
+
+func selfSignedCert(t *testing.T) (tls.Certificate, []byte) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "localhost"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		DNSNames:              []string{"localhost"},
+		IPAddresses:           []stdnet.IP{stdnet.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(der)
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, sum[:]
+}
+
+// startTLSServer counts completed handshakes; each accepted connection is kept
+// open so the client side can be reused from the pool.
+func startTLSServer(t *testing.T, cert tls.Certificate) (stdnet.Listener, *atomic.Int32) {
+	t.Helper()
+	ln, err := stdnet.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var handshakes atomic.Int32
+	tlsLn := tls.NewListener(ln, &tls.Config{GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+		handshakes.Add(1)
+		return &cert, nil
+	}})
+	go func() {
+		for {
+			conn, err := tlsLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(c stdnet.Conn) {
+				defer c.Close()
+				_, _ = io.Copy(io.Discard, c)
+			}(conn)
+		}
+	}()
+	t.Cleanup(func() { tlsLn.Close() })
+	return ln, &handshakes
+}
+
+// TestDialWarmsTLSHandshake checks that connections pre-dialed by the pool
+// arrive at Dial already handshaken, so only the first request pays for it.
+func TestDialWarmsTLSHandshake(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping pool integration test in short mode")
+	}
+	t.Setenv("XRAY_TCP_POOL_SIZE", "5")
+	if internet.TCPPoolStatistics().Size == 0 {
+		t.Skip("TCP connection pool is disabled")
+	}
+	cert, pin := selfSignedCert(t)
+	ln, handshakes := startTLSServer(t, cert)
+	tcpAddr := ln.Addr().(*stdnet.TCPAddr)
+	dest := net.TCPDestination(net.ParseAddress(tcpAddr.IP.String()), net.Port(tcpAddr.Port))
+
+	streamSettings := &internet.MemoryStreamConfig{
+		ProtocolSettings: &Config{},
+		SecuritySettings: &itls.Config{
+			ServerName:           "localhost",
+			PinnedPeerCertSha256: [][]byte{pin},
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	first, err := Dial(ctx, dest, streamSettings)
+	if err != nil {
+		t.Fatalf("first dial: %v", err)
+	}
+	first.Close()
+	time.Sleep(50 * time.Millisecond)
+	before := internet.TCPPoolStatistics()
+	beforeHandshakes := handshakes.Load()
+
+	second, err := Dial(ctx, dest, streamSettings)
+	if err != nil {
+		t.Fatalf("second dial: %v", err)
+	}
+	second.Close()
+	after := internet.TCPPoolStatistics()
+
+	if after.Hits <= before.Hits {
+		t.Fatalf("second dial did not hit the pool: hits %d -> %d", before.Hits, after.Hits)
+	}
+	if after.Dials != before.Dials {
+		t.Fatalf("second dial opened new connections: dials %d -> %d", before.Dials, after.Dials)
+	}
+	if got := handshakes.Load(); got != beforeHandshakes {
+		t.Fatalf("second dial performed a TLS handshake: handshakes %d -> %d", beforeHandshakes, got)
+	}
+}

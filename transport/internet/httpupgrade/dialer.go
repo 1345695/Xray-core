@@ -60,34 +60,45 @@ func (c *ConnRF) Read(b []byte) (int, error) {
 func dialhttpUpgrade(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (net.Conn, error) {
 	transportConfiguration := streamSettings.ProtocolSettings.(*Config)
 
+	tConfig := tls.ConfigFromStreamSettings(streamSettings)
+	var warm func(context.Context, net.Conn) (net.Conn, error)
+	warmKey := ""
+	if tConfig != nil {
+		tlsConfig := tConfig.GetTLSConfig(tls.WithDestination(dest), tls.WithNextProto("http/1.1"))
+		warm = tls.ClientHandshake(tConfig, tlsConfig)
+		warmKey = tls.ConfigPoolKey(tConfig) + "|httpupgrade"
+	}
+
 	var pconn net.Conn
 	var err error
 	if streamSettings.FinalMask != nil {
 		pconn, err = streamSettings.FinalMask.DialTCP(ctx, dest)
-	} else {
-		pconn, err = internet.DialSystem(ctx, dest, streamSettings.SocketSettings)
-	}
-	if err != nil {
-		errors.LogErrorInner(ctx, err, "failed to dial to ", dest)
-		return nil, err
-	}
-
-	var conn net.Conn
-	var requestURL url.URL
-	tConfig := tls.ConfigFromStreamSettings(streamSettings)
-	if tConfig != nil {
-		tlsConfig := tConfig.GetTLSConfig(tls.WithDestination(dest), tls.WithNextProto("http/1.1"))
-		if fingerprint := tls.GetFingerprint(tConfig.Fingerprint); fingerprint != nil {
-			conn = tls.UClient(pconn, tlsConfig, fingerprint)
-			if err := conn.(*tls.UConn).WebsocketHandshakeContext(ctx); err != nil {
+		if err != nil {
+			errors.LogErrorInner(ctx, err, "failed to dial to ", dest)
+			return nil, err
+		}
+		if warm != nil {
+			pconn, err = warm(ctx, pconn)
+			if err != nil {
 				return nil, err
 			}
-		} else {
-			conn = tls.Client(pconn, tlsConfig)
 		}
+	} else {
+		if warm != nil {
+			ctx = internet.WithTCPPoolHandshake(ctx, warmKey, warm)
+		}
+		pconn, err = internet.DialSystem(ctx, dest, streamSettings.SocketSettings)
+		if err != nil {
+			errors.LogErrorInner(ctx, err, "failed to dial to ", dest)
+			return nil, err
+		}
+	}
+
+	conn := pconn
+	var requestURL url.URL
+	if tConfig != nil {
 		requestURL.Scheme = "https"
 	} else {
-		conn = pconn
 		requestURL.Scheme = "http"
 	}
 

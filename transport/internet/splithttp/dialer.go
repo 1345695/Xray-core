@@ -115,34 +115,42 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
 
 	transportConfig := streamSettings.ProtocolSettings.(*Config)
 
+	var warm func(context.Context, net.Conn) (net.Conn, error)
+	warmKey := ""
+	if gotlsConfig != nil {
+		warm = tls.ClientHandshake(tlsConfig, gotlsConfig)
+		warmKey = tls.ConfigPoolKey(tlsConfig) + "|splithttp"
+	}
+
 	dialContext := func(ctxInner context.Context) (net.Conn, error) {
 		var conn net.Conn
 		var err error
 		if streamSettings.FinalMask != nil {
 			conn, err = streamSettings.FinalMask.DialTCP(ctxInner, dest)
-		} else {
-			conn, err = internet.DialSystem(ctxInner, dest, streamSettings.SocketSettings)
-		}
-		if err != nil {
-			return nil, err
+			if err != nil {
+				return nil, err
+			}
+			if realityConfig != nil {
+				return reality.UClient(conn, realityConfig, ctxInner, dest)
+			}
+			if warm != nil {
+				return warm(ctxInner, conn)
+			}
+			return conn, nil
 		}
 
 		if realityConfig != nil {
+			conn, err = internet.DialSystem(ctxInner, dest, streamSettings.SocketSettings)
+			if err != nil {
+				return nil, err
+			}
 			return reality.UClient(conn, realityConfig, ctxInner, dest)
 		}
 
-		if gotlsConfig != nil {
-			if fingerprint := tls.GetFingerprint(tlsConfig.Fingerprint); fingerprint != nil {
-				conn = tls.UClient(conn, gotlsConfig, fingerprint)
-				if err := conn.(*tls.UConn).HandshakeContext(ctxInner); err != nil {
-					return nil, err
-				}
-			} else {
-				conn = tls.Client(conn, gotlsConfig)
-			}
+		if warm != nil {
+			ctxInner = internet.WithTCPPoolHandshake(ctxInner, warmKey, warm)
 		}
-
-		return conn, nil
+		return internet.DialSystem(ctxInner, dest, streamSettings.SocketSettings)
 	}
 
 	var keepAlivePeriod time.Duration

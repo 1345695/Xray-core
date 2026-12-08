@@ -264,7 +264,13 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 			dest.Address = net.IPAddress(ips[dice.Roll(len(ips))])
 			errors.LogInfo(ctx, "replace destination with "+dest.String())
 		} else {
-			return TcpRaceDial(ctx, src, ips, dest.Port, sockopt, dest.Address.String())
+			conn, err := TcpRaceDial(ctx, src, ips, dest.Port, sockopt, dest.Address.String())
+			if err != nil {
+				return nil, err
+			}
+			// The race dial bypasses the warm pool, so the handshake the caller
+			// asked for still has to run.
+			return runWarm(ctx, tcpWarmHandshakeFromContext(ctx), conn)
 		}
 	}
 
@@ -276,7 +282,11 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 		if h == nil {
 			return nil, errors.New("there is no outbound handler for dialerProxy")
 		}
-		return redirect(ctx, dest, sockopt.DialerProxy, h), nil
+		conn := redirect(ctx, dest, sockopt.DialerProxy, h)
+		if conn == nil {
+			return nil, errors.New("failed to redirect to " + sockopt.DialerProxy)
+		}
+		return runWarm(ctx, tcpWarmHandshakeFromContext(ctx), conn)
 	}
 
 	return effectiveSystemDialer.Dial(ctx, src, dest, sockopt)

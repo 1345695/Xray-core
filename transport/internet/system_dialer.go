@@ -168,7 +168,13 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 		}
 	}
 
-	return dialer.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
+	dialFn := func(dialCtx context.Context) (net.Conn, error) {
+		return dialer.DialContext(dialCtx, dest.Network.SystemString(), dest.NetAddr())
+	}
+	// TCP connections go through the warm pool: a request takes a
+	// pre-established connection when one is parked for this destination, and
+	// the pool replenishes itself in the background.
+	return dialWithTCPPool(ctx, src, dest, sockopt, dialFn)
 }
 
 func (d *DefaultSystemDialer) DestIpAddress() net.IP {
