@@ -61,12 +61,10 @@ func dialhttpUpgrade(ctx context.Context, dest net.Destination, streamSettings *
 	transportConfiguration := streamSettings.ProtocolSettings.(*Config)
 
 	tConfig := tls.ConfigFromStreamSettings(streamSettings)
-	var warm func(context.Context, net.Conn) (net.Conn, error)
-	warmKey := ""
+	var handshake func(context.Context, net.Conn) (net.Conn, error)
 	if tConfig != nil {
 		tlsConfig := tConfig.GetTLSConfig(tls.WithDestination(dest), tls.WithNextProto("http/1.1"))
-		warm = tls.ClientHandshake(tConfig, tlsConfig)
-		warmKey = tls.ClientHandshakeKey(tConfig, tlsConfig, "httpupgrade")
+		handshake = tls.ClientHandshake(tConfig, tlsConfig)
 	}
 
 	var pconn net.Conn
@@ -77,19 +75,16 @@ func dialhttpUpgrade(ctx context.Context, dest net.Destination, streamSettings *
 			errors.LogErrorInner(ctx, err, "failed to dial to ", dest)
 			return nil, err
 		}
-		if warm != nil {
-			pconn, err = warm(ctx, pconn)
-			if err != nil {
-				return nil, err
-			}
-		}
 	} else {
-		if warm != nil {
-			ctx = internet.WithTCPPoolHandshake(ctx, warmKey, warm)
-		}
 		pconn, err = internet.DialSystem(ctx, dest, streamSettings.SocketSettings)
 		if err != nil {
 			errors.LogErrorInner(ctx, err, "failed to dial to ", dest)
+			return nil, err
+		}
+	}
+	if handshake != nil {
+		pconn, err = handshake(ctx, pconn)
+		if err != nil {
 			return nil, err
 		}
 	}

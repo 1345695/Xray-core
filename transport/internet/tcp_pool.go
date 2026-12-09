@@ -26,6 +26,9 @@ import (
 // the pool tops itself back up in the background so that the next request
 // finds a ready connection instead of paying the TCP handshake again.
 //
+// Only TCP sockets are pre-established. Protocol handshakes (TLS, WebSocket,
+// ...) always run on demand, after a connection is handed out.
+//
 // A parked connection is watched by a small goroutine blocked on a one byte
 // read: if the peer closes it (or sends unsolicited data) while it is idle,
 // the connection is dropped and replaced instead of being handed to a
@@ -144,18 +147,13 @@ type tcpPoolKey struct {
 	src     string
 	dest    string
 	sockopt string
-	// warm identifies the handshake that was completed on the parked
-	// connections (a TLS configuration, for example), so that connections
-	// warmed differently are never handed out to each other.
-	warm string
 }
 
-func tcpPoolKeyOf(src net.Address, dest net.Destination, sockopt *SocketConfig, warmKey string) tcpPoolKey {
+func tcpPoolKeyOf(src net.Address, dest net.Destination, sockopt *SocketConfig) tcpPoolKey {
 	return tcpPoolKey{
 		src:     addressKey(src),
 		dest:    dest.NetAddr(),
 		sockopt: sockoptKey(sockopt),
-		warm:    warmKey,
 	}
 }
 
@@ -257,7 +255,6 @@ const (
 type tcpPoolEntry struct {
 	key  tcpPoolKey
 	dial func(context.Context) (net.Conn, error)
-	warm *tcpWarmHandshake
 
 	mu        sync.Mutex
 	idle      []*tcpPooledConn
@@ -374,103 +371,29 @@ func defaultTCPPool() *tcpConnPool {
 	return tcpPool
 }
 
-// tcpWarmHandshake is an optional handshake run on every connection the pool
-// builds, so that a parked connection is already usable by the transport that
-// asked for it (TLS, for example). The warm function owns the connection it is
-// given: on failure it must close it and return nil.
-type tcpWarmHandshake struct {
-	key  string
-	warm func(context.Context, net.Conn) (net.Conn, error)
-}
-
-type tcpWarmHandshakeCtxKey struct{}
-
-// WithTCPPoolHandshake makes the warm pool finish warm on every connection it
-// establishes for this dial, including the ones it pre-dials, and keeps those
-// connections apart from connections warmed with a different key.
-func WithTCPPoolHandshake(ctx context.Context, key string, warm func(context.Context, net.Conn) (net.Conn, error)) context.Context {
-	if warm == nil {
-		return ctx
-	}
-	return context.WithValue(ctx, tcpWarmHandshakeCtxKey{}, &tcpWarmHandshake{key: key, warm: warm})
-}
-
-func tcpWarmHandshakeFromContext(ctx context.Context) *tcpWarmHandshake {
-	w, _ := ctx.Value(tcpWarmHandshakeCtxKey{}).(*tcpWarmHandshake)
-	return w
-}
-
-func tcpWarmKeyOf(w *tcpWarmHandshake) string {
-	if w == nil {
-		return ""
-	}
-	return w.key
-}
-
-type tcpPoolBypassCtxKey struct{}
-
-// withTCPPoolBypass makes TCP dials made with ctx skip the warm pool
-// completely: no parked connection is taken and no handshake is run. The
-// Happy Eyeballs race uses it so that only the winning connection is warmed,
-// exactly once, after the race is decided.
-func withTCPPoolBypass(ctx context.Context) context.Context {
-	return context.WithValue(ctx, tcpPoolBypassCtxKey{}, true)
-}
-
-func tcpPoolBypassFromContext(ctx context.Context) bool {
-	bypass, _ := ctx.Value(tcpPoolBypassCtxKey{}).(bool)
-	return bypass
-}
-
-// runWarm applies the handshake and reports the connection to use.
-func runWarm(ctx context.Context, w *tcpWarmHandshake, conn net.Conn) (net.Conn, error) {
-	if w == nil || w.warm == nil {
-		return conn, nil
-	}
-	return w.warm(ctx, conn)
-}
-
 // dialWithTCPPool returns a TCP connection to dest, preferring an already
 // established one from the warm pool.
 func dialWithTCPPool(ctx context.Context, src net.Address, dest net.Destination, sockopt *SocketConfig, dialFn func(context.Context) (net.Conn, error)) (net.Conn, error) {
-	if tcpPoolBypassFromContext(ctx) {
-		return dialFn(ctx)
-	}
-	warm := tcpWarmHandshakeFromContext(ctx)
 	pool := defaultTCPPool()
 	if pool == nil || dest.Network != net.Network_TCP || (sockopt != nil && len(sockopt.DialerProxy) > 0) {
-		conn, err := dialFn(ctx)
-		if err != nil {
-			return nil, err
-		}
-		// The caller asked for a warm connection even though the pool does not
-		// hold it; hand out a usable one either way.
-		return runWarm(ctx, warm, conn)
+		return dialFn(ctx)
 	}
-	return pool.acquire(ctx, tcpPoolKeyOf(src, dest, sockopt, tcpWarmKeyOf(warm)), dialFn, warm)
+	return pool.acquire(ctx, tcpPoolKeyOf(src, dest, sockopt), dialFn)
 }
 
 // acquire hands out a parked connection or dials a fresh one, and makes sure
 // the pool is replenished in the background either way.
-func (p *tcpConnPool) acquire(ctx context.Context, key tcpPoolKey, dialFn func(context.Context) (net.Conn, error), warm *tcpWarmHandshake) (net.Conn, error) {
+func (p *tcpConnPool) acquire(ctx context.Context, key tcpPoolKey, dialFn func(context.Context) (net.Conn, error)) (net.Conn, error) {
 	if p == nil || p.cfg.size <= 0 {
-		conn, err := dialFn(ctx)
-		if err != nil {
-			return nil, err
-		}
-		return runWarm(ctx, warm, conn)
+		return dialFn(ctx)
 	}
 	select {
 	case <-p.stop:
-		conn, err := dialFn(ctx)
-		if err != nil {
-			return nil, err
-		}
-		return runWarm(ctx, warm, conn)
+		return dialFn(ctx)
 	default:
 	}
 
-	entry := p.entry(key, dialFn, warm)
+	entry := p.entry(key, dialFn)
 	// A parked connection may turn out to be dead; try the next one instead of
 	// dialing, but never scan more than the pool can hold.
 	for tries := 0; tries <= p.cfg.size; tries++ {
@@ -495,12 +418,10 @@ func (p *tcpConnPool) acquire(ctx context.Context, key tcpPoolKey, dialFn func(c
 		return nil, err
 	}
 	p.counters.dials.Add(1)
-	// A warm connection that fails its handshake is a dial failure: the caller
-	// must not receive the raw connection.
-	return runWarm(ctx, warm, conn)
+	return conn, nil
 }
 
-func (p *tcpConnPool) entry(key tcpPoolKey, dialFn func(context.Context) (net.Conn, error), warm *tcpWarmHandshake) *tcpPoolEntry {
+func (p *tcpConnPool) entry(key tcpPoolKey, dialFn func(context.Context) (net.Conn, error)) *tcpPoolEntry {
 	now := time.Now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -509,14 +430,13 @@ func (p *tcpConnPool) entry(key tcpPoolKey, dialFn func(context.Context) (net.Co
 		e.lastUsed = now
 		e.mu.Lock()
 		e.dial = dialFn
-		e.warm = warm
 		e.mu.Unlock()
 		return e
 	}
 	if len(p.entries) >= p.cfg.maxKeys {
 		p.evictLocked()
 	}
-	e := &tcpPoolEntry{key: key, dial: dialFn, warm: warm, lastUsed: now}
+	e := &tcpPoolEntry{key: key, dial: dialFn, lastUsed: now}
 	p.entries[key] = e
 	return e
 }
@@ -600,7 +520,6 @@ func (p *tcpConnPool) refill(e *tcpPoolEntry) {
 			return
 		}
 		dialFn := e.dial
-		warm := e.warm
 		e.mu.Unlock()
 
 		if dialFn == nil {
@@ -612,11 +531,6 @@ func (p *tcpConnPool) refill(e *tcpPoolEntry) {
 
 		dialCtx, cancel := context.WithTimeout(ctx, p.cfg.dialTimeout)
 		conn, err := dialFn(dialCtx)
-		if err == nil {
-			// The handshake runs before the deadline is released so that the
-			// parked connection is already usable by the transport.
-			conn, err = runWarm(dialCtx, warm, conn)
-		}
 		cancel()
 		if err != nil {
 			errors.LogDebug(ctx, "tcp pool: pre-dial to "+e.key.dest+" failed: "+err.Error())

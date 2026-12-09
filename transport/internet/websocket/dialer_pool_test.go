@@ -123,10 +123,10 @@ func waitForStats(t *testing.T, what string, cond func() bool) {
 	t.Fatalf("timed out waiting for %s", what)
 }
 
-// TestWSSReusesTLSHandshakenConnection checks that a wss dial hands out a
-// connection whose TLS handshake already happened during pre-dial, so the
-// request path only pays for the HTTP upgrade.
-func TestWSSReusesTLSHandshakenConnection(t *testing.T) {
+// TestWSSReusesPooledTCPConnection checks that a wss dial obtains its socket
+// from the pool of pre-dialed TCP connections, while the TLS handshake and the
+// HTTP upgrade still run per request.
+func TestWSSReusesPooledTCPConnection(t *testing.T) {
 	t.Setenv("XRAY_TCP_POOL_SIZE", "5")
 	if internet.TCPPoolStatistics().Size == 0 {
 		t.Skip("warm pool is disabled in tests")
@@ -146,12 +146,12 @@ func TestWSSReusesTLSHandshakenConnection(t *testing.T) {
 	echoWSS(t, first)
 	first.Close()
 
-	// One handshake for the request and one per pre-dialed connection.
-	waitForStats(t, "pre-dialed TLS connections", func() bool {
-		return handshakes.Load() >= 6
+	waitForStats(t, "pre-dialed TCP connections", func() bool {
+		return internet.TCPPoolStatistics().Idle >= 5
 	})
 
 	before := internet.TCPPoolStatistics()
+	beforeHandshakes := handshakes.Load()
 	second, err := Dial(context.Background(), dest, streamSettings)
 	if err != nil {
 		t.Fatalf("second dial: %v", err)
@@ -161,9 +161,12 @@ func TestWSSReusesTLSHandshakenConnection(t *testing.T) {
 
 	after := internet.TCPPoolStatistics()
 	if after.Hits != before.Hits+1 {
-		t.Fatalf("second dial did not reuse a warm connection: hits %d -> %d", before.Hits, after.Hits)
+		t.Fatalf("second dial did not reuse a pooled connection: hits %d -> %d", before.Hits, after.Hits)
 	}
 	if after.Dials != before.Dials {
 		t.Fatalf("second dial opened a new socket: dials %d -> %d", before.Dials, after.Dials)
+	}
+	if got := handshakes.Load(); got != beforeHandshakes+1 {
+		t.Fatalf("second dial handshakes %d -> %d, want exactly one new handshake", beforeHandshakes, got)
 	}
 }

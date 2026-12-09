@@ -115,11 +115,9 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
 
 	transportConfig := streamSettings.ProtocolSettings.(*Config)
 
-	var warm func(context.Context, net.Conn) (net.Conn, error)
-	warmKey := ""
+	var handshake func(context.Context, net.Conn) (net.Conn, error)
 	if gotlsConfig != nil {
-		warm = tls.ClientHandshake(tlsConfig, gotlsConfig)
-		warmKey = tls.ClientHandshakeKey(tlsConfig, gotlsConfig, "splithttp")
+		handshake = tls.ClientHandshake(tlsConfig, gotlsConfig)
 	}
 
 	dialContext := func(ctxInner context.Context) (net.Conn, error) {
@@ -127,30 +125,19 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
 		var err error
 		if streamSettings.FinalMask != nil {
 			conn, err = streamSettings.FinalMask.DialTCP(ctxInner, dest)
-			if err != nil {
-				return nil, err
-			}
-			if realityConfig != nil {
-				return reality.UClient(conn, realityConfig, ctxInner, dest)
-			}
-			if warm != nil {
-				return warm(ctxInner, conn)
-			}
-			return conn, nil
-		}
-
-		if realityConfig != nil {
+		} else {
 			conn, err = internet.DialSystem(ctxInner, dest, streamSettings.SocketSettings)
-			if err != nil {
-				return nil, err
-			}
+		}
+		if err != nil {
+			return nil, err
+		}
+		if realityConfig != nil {
 			return reality.UClient(conn, realityConfig, ctxInner, dest)
 		}
-
-		if warm != nil {
-			ctxInner = internet.WithTCPPoolHandshake(ctxInner, warmKey, warm)
+		if handshake != nil {
+			return handshake(ctxInner, conn)
 		}
-		return internet.DialSystem(ctxInner, dest, streamSettings.SocketSettings)
+		return conn, nil
 	}
 
 	var keepAlivePeriod time.Duration

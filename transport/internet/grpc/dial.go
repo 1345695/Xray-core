@@ -124,25 +124,20 @@ func getGrpcClient(ctx context.Context, dest net.Destination, streamSettings *in
 			gctx = session.ContextWithTimeoutOnly(gctx, true)
 
 			destTCP := net.TCPDestination(address, port)
-			var warm func(context.Context, net.Conn) (net.Conn, error)
-			warmKey := ""
+			var handshake func(context.Context, net.Conn) (net.Conn, error)
 			if tlsConfig != nil {
 				config := tlsConfig.GetTLSConfig(tls.WithDestination(dest))
-				warm = tls.ClientHandshake(tlsConfig, config)
-				warmKey = tls.ClientHandshakeKey(tlsConfig, config, "grpc")
+				handshake = tls.ClientHandshake(tlsConfig, config)
 			}
 
 			var c net.Conn
 			if streamSettings.FinalMask != nil {
 				c, err = streamSettings.FinalMask.DialTCP(gctx, destTCP)
-				if err == nil && warm != nil {
-					c, err = warm(gctx, c)
-				}
 			} else {
-				if warm != nil {
-					gctx = internet.WithTCPPoolHandshake(gctx, warmKey, warm)
-				}
 				c, err = internet.DialSystem(gctx, destTCP, streamSettings.SocketSettings)
+			}
+			if err == nil && handshake != nil {
+				c, err = handshake(gctx, c)
 			}
 			if err == nil && realityConfig != nil {
 				return reality.UClient(c, realityConfig, gctx, dest)

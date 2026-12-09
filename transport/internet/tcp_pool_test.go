@@ -8,8 +8,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/xtls/xray-core/common/net"
 )
 
 // pipeDialer hands out net.Pipe connections so a test can decide exactly when
@@ -94,7 +92,7 @@ func TestTCPPoolPrewarmsAndReuses(t *testing.T) {
 
 	key := tcpPoolKey{dest: "example.com:443"}
 
-	conn, err := p.acquire(context.Background(), key, d.dial, nil)
+	conn, err := p.acquire(context.Background(), key, d.dial)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +112,7 @@ func TestTCPPoolPrewarmsAndReuses(t *testing.T) {
 	}
 
 	// The second request is served from the pool without a synchronous dial.
-	second, err := p.acquire(context.Background(), key, d.dial, nil)
+	second, err := p.acquire(context.Background(), key, d.dial)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +138,7 @@ func TestTCPPoolSkipsDeadConnections(t *testing.T) {
 	defer d.closeAll()
 
 	key := tcpPoolKey{dest: "example.com:443"}
-	if _, err := p.acquire(context.Background(), key, d.dial, nil); err != nil {
+	if _, err := p.acquire(context.Background(), key, d.dial); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, "5 pre-dialed connections", func() bool {
@@ -151,7 +149,7 @@ func TestTCPPoolSkipsDeadConnections(t *testing.T) {
 	d.closePeers()
 	time.Sleep(50 * time.Millisecond)
 
-	conn, err := p.acquire(context.Background(), key, d.dial, nil)
+	conn, err := p.acquire(context.Background(), key, d.dial)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,7 +179,7 @@ func TestTCPPoolDropsExpiredConnections(t *testing.T) {
 	defer d.closeAll()
 
 	key := tcpPoolKey{dest: "example.com:443"}
-	if _, err := p.acquire(context.Background(), key, d.dial, nil); err != nil {
+	if _, err := p.acquire(context.Background(), key, d.dial); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, "3 pre-dialed connections", func() bool {
@@ -190,7 +188,7 @@ func TestTCPPoolDropsExpiredConnections(t *testing.T) {
 
 	time.Sleep(80 * time.Millisecond)
 
-	if _, err := p.acquire(context.Background(), key, d.dial, nil); err != nil {
+	if _, err := p.acquire(context.Background(), key, d.dial); err != nil {
 		t.Fatal(err)
 	}
 	if got := p.counters.hits.Load(); got != 0 {
@@ -214,7 +212,7 @@ func TestTCPPoolDisabled(t *testing.T) {
 
 	key := tcpPoolKey{dest: "example.com:443"}
 	for i := 0; i < 3; i++ {
-		if _, err := p.acquire(context.Background(), key, d.dial, nil); err != nil {
+		if _, err := p.acquire(context.Background(), key, d.dial); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -239,7 +237,7 @@ func TestTCPPoolConcurrentAcquire(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for j := 0; j < 8; j++ {
-				conn, err := p.acquire(context.Background(), key, d.dial, nil)
+				conn, err := p.acquire(context.Background(), key, d.dial)
 				if err != nil {
 					t.Error(err)
 					return
@@ -274,6 +272,7 @@ func TestTCPPoolKeyIncludesSocketOptions(t *testing.T) {
 // TestTCPPoolLiveListener exercises the pool against a real TCP listener: the
 // parked connections must be genuine sockets that a request can write through,
 // and a hit must not open a new socket.
+
 func TestTCPPoolLiveListener(t *testing.T) {
 	listener, err := stdnet.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -307,7 +306,7 @@ func TestTCPPoolLiveListener(t *testing.T) {
 
 	key := tcpPoolKey{dest: addr}
 
-	conn, err := p.acquire(context.Background(), key, dialFn, nil)
+	conn, err := p.acquire(context.Background(), key, dialFn)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -333,7 +332,7 @@ func TestTCPPoolLiveListener(t *testing.T) {
 	})
 	acceptedBefore := accepted.Load()
 
-	reused, err := p.acquire(context.Background(), key, dialFn, nil)
+	reused, err := p.acquire(context.Background(), key, dialFn)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -349,162 +348,4 @@ func TestTCPPoolLiveListener(t *testing.T) {
 	waitFor(t, "refill after a live hit", func() bool {
 		return p.counters.refills.Load() >= 6
 	})
-}
-
-// taggedConn marks a connection the warm handshake has already been applied to.
-type taggedConn struct{ stdnet.Conn }
-
-func TestTCPPoolWarmsPreDialedConnections(t *testing.T) {
-	p := newTestTCPPool()
-	d := &pipeDialer{}
-	defer d.closeAll()
-
-	var warmed atomic.Int64
-	var mu sync.Mutex
-	warmCount := make(map[stdnet.Conn]int)
-	warm := &tcpWarmHandshake{key: "tls", warm: func(_ context.Context, conn stdnet.Conn) (stdnet.Conn, error) {
-		warmed.Add(1)
-		mu.Lock()
-		warmCount[conn]++
-		mu.Unlock()
-		return &taggedConn{Conn: conn}, nil
-	}}
-	key := tcpPoolKey{dest: "example.com:443", warm: "tls"}
-
-	conn, err := p.acquire(context.Background(), key, d.dial, warm)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := conn.(*taggedConn); !ok {
-		t.Fatalf("dialed connection was not warmed: %T", conn)
-	}
-
-	// The parked connections must be warmed as well, not only the one the
-	// caller receives.
-	// One synchronous dial plus five pre-dials.
-	waitFor(t, "6 warmed connections", func() bool {
-		return warmed.Load() == 6
-	})
-
-	reused, err := p.acquire(context.Background(), key, d.dial, warm)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := reused.(*taggedConn); !ok {
-		t.Fatalf("reused connection was not warmed: %T", reused)
-	}
-	if got := p.counters.hits.Load(); got != 1 {
-		t.Fatalf("hits = %d, want 1", got)
-	}
-	mu.Lock()
-	reusedWarmCount := warmCount[reused.(*taggedConn).Conn]
-	mu.Unlock()
-	if reusedWarmCount != 1 {
-		t.Fatalf("reused connection was warmed %d times, want 1", reusedWarmCount)
-	}
-	reused.Close()
-
-	// The hit triggers one more pre-dial, which must be warmed too.
-	waitFor(t, "refill warmed after a hit", func() bool {
-		return warmed.Load() == 7
-	})
-}
-
-func TestTCPPoolWarmFailureDoesNotParkConnections(t *testing.T) {
-	p := newTestTCPPool()
-	d := &pipeDialer{}
-	defer d.closeAll()
-
-	warm := &tcpWarmHandshake{key: "tls", warm: func(context.Context, stdnet.Conn) (stdnet.Conn, error) {
-		return nil, stdnet.ErrClosed
-	}}
-	key := tcpPoolKey{dest: "example.com:443", warm: "tls"}
-
-	if _, err := p.acquire(context.Background(), key, d.dial, warm); err == nil {
-		t.Fatal("acquire succeeded although the warm handshake failed")
-	}
-	entry := p.entry(key, d.dial, warm)
-	if got := entry.idleCount(); got != 0 {
-		t.Fatalf("a connection that failed its handshake was parked: idle = %d", got)
-	}
-}
-
-func TestTCPPoolKeepsWarmKeysApart(t *testing.T) {
-	p := newTestTCPPool()
-	d := &pipeDialer{}
-	defer d.closeAll()
-
-	warmA := &tcpWarmHandshake{key: "a", warm: func(_ context.Context, conn stdnet.Conn) (stdnet.Conn, error) {
-		return conn, nil
-	}}
-	warmB := &tcpWarmHandshake{key: "b", warm: func(_ context.Context, conn stdnet.Conn) (stdnet.Conn, error) {
-		return conn, nil
-	}}
-	keyA := tcpPoolKey{dest: "example.com:443", warm: "a"}
-	keyB := tcpPoolKey{dest: "example.com:443", warm: "b"}
-
-	if _, err := p.acquire(context.Background(), keyA, d.dial, warmA); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, "5 parked connections", func() bool {
-		return p.counters.refills.Load() >= 5
-	})
-	if _, err := p.acquire(context.Background(), keyB, d.dial, warmB); err != nil {
-		t.Fatal(err)
-	}
-	if got := p.counters.hits.Load(); got != 0 {
-		t.Fatalf("a connection warmed under another key was handed out: hits = %d", got)
-	}
-}
-
-func TestDialWithTCPPoolWarmsBypassPaths(t *testing.T) {
-	d := &pipeDialer{}
-	defer d.closeAll()
-
-	var warmed atomic.Int64
-	warm := &tcpWarmHandshake{key: "tls", warm: func(_ context.Context, conn stdnet.Conn) (stdnet.Conn, error) {
-		warmed.Add(1)
-		return &taggedConn{Conn: conn}, nil
-	}}
-	ctx := WithTCPPoolHandshake(context.Background(), "tls", warm.warm)
-	// A dialer proxy keeps the connection out of the pool, but the caller still
-	// needs the handshake applied to the connection it receives.
-	sockopt := &SocketConfig{DialerProxy: "proxy"}
-	conn, err := dialWithTCPPool(ctx, nil, net.TCPDestination(net.DomainAddress("example.com"), 443), sockopt, d.dial)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := conn.(*taggedConn); !ok {
-		t.Fatalf("bypassed connection was not warmed: %T", conn)
-	}
-	if got := warmed.Load(); got != 1 {
-		t.Fatalf("warmed = %d, want 1", got)
-	}
-}
-
-func TestDialWithTCPPoolBypassSkipsPoolAndWarm(t *testing.T) {
-	d := &pipeDialer{}
-	defer d.closeAll()
-
-	var warmed atomic.Int64
-	warm := func(_ context.Context, conn stdnet.Conn) (stdnet.Conn, error) {
-		warmed.Add(1)
-		return &taggedConn{Conn: conn}, nil
-	}
-	ctx := WithTCPPoolHandshake(context.Background(), "tls", warm)
-	ctx = withTCPPoolBypass(ctx)
-	conn, err := dialWithTCPPool(ctx, nil, net.TCPDestination(net.DomainAddress("example.com"), 443), nil, d.dial)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	if _, ok := conn.(*taggedConn); ok {
-		t.Fatal("bypassed connection was warmed; the caller must warm the race winner itself")
-	}
-	if got := warmed.Load(); got != 0 {
-		t.Fatalf("warmed = %d, want 0: the handshake would run twice on the race winner", got)
-	}
-	if got := d.dials.Load(); got != 1 {
-		t.Fatalf("dials = %d, want 1", got)
-	}
 }

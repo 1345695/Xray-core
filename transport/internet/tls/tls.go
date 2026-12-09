@@ -3,10 +3,7 @@ package tls
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/tls"
-	"encoding/hex"
-	"fmt"
 	"math/big"
 	"slices"
 	"sync/atomic"
@@ -16,7 +13,6 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/utils"
-	"google.golang.org/protobuf/proto"
 )
 
 type Interface interface {
@@ -263,55 +259,10 @@ func GetFingerprint(name string) (fingerprint *utls.ClientHelloID) {
 	return
 }
 
-// ClientHandshakeKey returns the pool key of a client handshake. Connections
-// whose handshake finished under one key must not be handed to a client using
-// another one, so the warm pool keys them by this value.
-//
-// Hashing the configuration alone is not enough: several handshake parameters
-// are derived at dial time and may differ between requests carrying the same
-// configuration. The key therefore also covers the effective SNI, the ALPN
-// list, the ECH configuration, the certificate verification state (including
-// per-session MITM rewrites of VerifyPeerCertByName) and a mode discriminator
-// supplied by the transport whose handshake runs differently (for example the
-// WebSocket handshake context).
-func ClientHandshakeKey(config *Config, tlsConfig *tls.Config, mode string) string {
-	h := sha256.New()
-	if config == nil {
-		h.Write([]byte("nil"))
-	} else if raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(config); err == nil {
-		h.Write(raw)
-	} else {
-		// Cannot fingerprint the message: fall back to the instance identity,
-		// which still keeps different configurations apart.
-		fmt.Fprintf(h, "ptr:%p", config)
-	}
-	fmt.Fprintf(h, "\x00mode:%s\x00sni:%s", mode, tlsConfig.ServerName)
-	for _, protocol := range tlsConfig.NextProtos {
-		fmt.Fprintf(h, "\x00alpn:%s", protocol)
-	}
-	if tlsConfig.InsecureSkipVerify {
-		h.Write([]byte("\x00insecure"))
-	}
-	if len(tlsConfig.EncryptedClientHelloConfigList) > 0 {
-		h.Write([]byte("\x00ech:"))
-		h.Write(tlsConfig.EncryptedClientHelloConfigList)
-	}
-	if r, ok := tlsConfig.Rand.(*RandCarrier); ok {
-		for _, name := range r.VerifyPeerCertByName {
-			fmt.Fprintf(h, "\x00verify:%s", name)
-		}
-		for _, pin := range r.PinnedPeerCertSha256 {
-			h.Write([]byte("\x00pin:"))
-			h.Write(pin)
-		}
-	}
-	return hex.EncodeToString(h.Sum(nil)[:16])
-}
-
 // ClientHandshake returns a function that completes a TLS client handshake on
-// a connection that was dialed ahead of time, using the fingerprint and ALPN
-// settings of config. It is what the connection pool runs on pre-dialed
-// connections so a request does not wait for the handshake.
+// the given connection, using the fingerprint and ALPN settings of config. The
+// returned function owns the connection: on failure it closes it and returns
+// an error.
 func ClientHandshake(config *Config, tlsConfig *tls.Config) func(context.Context, net.Conn) (net.Conn, error) {
 	fingerprint := GetFingerprint(config.Fingerprint)
 	return func(ctx context.Context, conn net.Conn) (net.Conn, error) {

@@ -75,9 +75,11 @@ func startTLSServer(t *testing.T, cert tls.Certificate) (stdnet.Listener, *atomi
 	return ln, &handshakes
 }
 
-// TestDialWarmsTLSHandshake checks that connections pre-dialed by the pool
-// arrive at Dial already handshaken, so only the first request pays for it.
-func TestDialWarmsTLSHandshake(t *testing.T) {
+// TestDialReusesPooledTCPConnection checks that the pool hands out its
+// pre-dialed sockets as plain TCP connections: only the first request pays for
+// the TCP connection, while every request still completes its own TLS
+// handshake over the pooled socket.
+func TestDialReusesPooledTCPConnection(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping pool integration test in short mode")
 	}
@@ -106,7 +108,8 @@ func TestDialWarmsTLSHandshake(t *testing.T) {
 		t.Fatalf("first dial: %v", err)
 	}
 	first.Close()
-	time.Sleep(50 * time.Millisecond)
+
+	waitForIdle(t, 5)
 	before := internet.TCPPoolStatistics()
 	beforeHandshakes := handshakes.Load()
 
@@ -123,7 +126,20 @@ func TestDialWarmsTLSHandshake(t *testing.T) {
 	if after.Dials != before.Dials {
 		t.Fatalf("second dial opened new connections: dials %d -> %d", before.Dials, after.Dials)
 	}
-	if got := handshakes.Load(); got != beforeHandshakes {
-		t.Fatalf("second dial performed a TLS handshake: handshakes %d -> %d", beforeHandshakes, got)
+	if got := handshakes.Load(); got != beforeHandshakes+1 {
+		t.Fatalf("second dial handshakes %d -> %d, want exactly one new handshake", beforeHandshakes, got)
 	}
+}
+
+// waitForIdle blocks until the pool parks at least n connections.
+func waitForIdle(t *testing.T, n int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if internet.TCPPoolStatistics().Idle >= n {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %d parked connections", n)
 }

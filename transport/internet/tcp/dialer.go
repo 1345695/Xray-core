@@ -68,10 +68,9 @@ func dialRaw(ctx context.Context, dest net.Destination, streamSettings *internet
 	return conn, nil
 }
 
-// dialWithTLS wraps the TCP connection in a TLS client. The handshake is
-// handed to the warm pool so that connections it dialed ahead of time arrive
-// already handshaken; connections that bypass the pool still complete the
-// handshake here.
+// dialWithTLS wraps the TCP connection in a TLS client. The TCP connection may
+// come from the warm pool (pre-dialed sockets only); the TLS handshake always
+// completes here.
 func dialWithTLS(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig, config *tls.Config) (net.Conn, error) {
 	mitmServerName := session.MitmServerNameFromContext(ctx)
 	mitmAlpn11 := session.MitmAlpn11FromContext(ctx)
@@ -113,8 +112,7 @@ func dialWithTLS(ctx context.Context, dest net.Destination, streamSettings *inte
 		}
 	}
 
-	warm := tls.ClientHandshake(config, tlsConfig)
-	warmKey := tls.ClientHandshakeKey(config, tlsConfig, "tcp")
+	handshake := tls.ClientHandshake(config, tlsConfig)
 
 	var conn net.Conn
 	var err error
@@ -123,10 +121,13 @@ func dialWithTLS(ctx context.Context, dest net.Destination, streamSettings *inte
 		if err != nil {
 			return nil, errors.New("failed to dial to dest").Base(err)
 		}
-		conn, err = warm(ctx, conn)
 	} else {
-		conn, err = internet.DialSystem(internet.WithTCPPoolHandshake(ctx, warmKey, warm), dest, streamSettings.SocketSettings)
+		conn, err = internet.DialSystem(ctx, dest, streamSettings.SocketSettings)
 	}
+	if err != nil {
+		return nil, err
+	}
+	conn, err = handshake(ctx, conn)
 	if err != nil {
 		if isFromMitmVerify {
 			return nil, errors.New("MITM freedom RAW TLS: failed to verify Domain Fronting certificate from " + mitmServerName).Base(err)

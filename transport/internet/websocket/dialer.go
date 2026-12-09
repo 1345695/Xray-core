@@ -75,12 +75,7 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 		dialer.TLSClientConfig = tlsConfig
 		fingerprint := tls.GetFingerprint(tConfig.Fingerprint)
 
-		// The warm pool finishes the handshake on the connections it parks, so
-		// a request only pays for the HTTP upgrade. The key covers the effective
-		// handshake semantics, so connections are never shared across transport
-		// modes or TLS parameters.
-		warmKey := tls.ClientHandshakeKey(tConfig, tlsConfig, "websocket")
-		warm := func(ctx context.Context, conn net.Conn) (net.Conn, error) {
+		handshake := func(ctx context.Context, conn net.Conn) (net.Conn, error) {
 			if fingerprint != nil {
 				cn := tls.UClient(conn, tlsConfig, fingerprint).(*tls.UConn)
 				if err := cn.WebsocketHandshakeContext(ctx); err != nil {
@@ -109,14 +104,17 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 		// gorilla reuses the connection returned here as is, so the handshake
 		// must already be complete when it comes back.
 		dialer.NetDialTLSContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var pconn net.Conn
+			var err error
 			if streamSettings.FinalMask != nil {
-				pconn, err := streamSettings.FinalMask.DialTCP(ctx, dest)
-				if err != nil {
-					return nil, errors.New("failed to dial to dest").Base(err)
-				}
-				return warm(ctx, pconn)
+				pconn, err = streamSettings.FinalMask.DialTCP(ctx, dest)
+			} else {
+				pconn, err = internet.DialSystem(ctx, dest, streamSettings.SocketSettings)
 			}
-			return internet.DialSystem(internet.WithTCPPoolHandshake(ctx, warmKey, warm), dest, streamSettings.SocketSettings)
+			if err != nil {
+				return nil, errors.New("failed to dial to dest").Base(err)
+			}
+			return handshake(ctx, pconn)
 		}
 	}
 
