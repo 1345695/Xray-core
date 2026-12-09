@@ -129,7 +129,7 @@ func getGrpcClient(ctx context.Context, dest net.Destination, streamSettings *in
 			if tlsConfig != nil {
 				config := tlsConfig.GetTLSConfig(tls.WithDestination(dest))
 				warm = tls.ClientHandshake(tlsConfig, config)
-				warmKey = tls.ConfigPoolKey(tlsConfig) + "|grpc"
+				warmKey = tls.ClientHandshakeKey(tlsConfig, config, "grpc")
 			}
 
 			var c net.Conn

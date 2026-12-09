@@ -114,18 +114,7 @@ func dialWithTLS(ctx context.Context, dest net.Destination, streamSettings *inte
 	}
 
 	warm := tls.ClientHandshake(config, tlsConfig)
-
-	warmKey := tls.ConfigPoolKey(config)
-	if tls.IsFromMitm(config.ServerName) || isFromMitmAlpn {
-		// MITM rewrites SNI and ALPN per request, so those connections must not
-		// share pre-dialed connections with regular ones.
-		warmKey += "|mitm:" + mitmServerName
-		if mitmAlpn11 {
-			warmKey += "|h1"
-		} else {
-			warmKey += "|h2"
-		}
-	}
+	warmKey := tls.ClientHandshakeKey(config, tlsConfig, "tcp")
 
 	var conn net.Conn
 	var err error

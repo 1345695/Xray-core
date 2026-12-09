@@ -76,9 +76,10 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 		fingerprint := tls.GetFingerprint(tConfig.Fingerprint)
 
 		// The warm pool finishes the handshake on the connections it parks, so
-		// a request only pays for the HTTP upgrade. Connections are only shared
-		// within one TLS configuration.
-		warmKey := tls.ConfigPoolKey(tConfig)
+		// a request only pays for the HTTP upgrade. The key covers the effective
+		// handshake semantics, so connections are never shared across transport
+		// modes or TLS parameters.
+		warmKey := tls.ClientHandshakeKey(tConfig, tlsConfig, "websocket")
 		warm := func(ctx context.Context, conn net.Conn) (net.Conn, error) {
 			if fingerprint != nil {
 				cn := tls.UClient(conn, tlsConfig, fingerprint).(*tls.UConn)

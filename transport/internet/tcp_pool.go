@@ -407,6 +407,21 @@ func tcpWarmKeyOf(w *tcpWarmHandshake) string {
 	return w.key
 }
 
+type tcpPoolBypassCtxKey struct{}
+
+// withTCPPoolBypass makes TCP dials made with ctx skip the warm pool
+// completely: no parked connection is taken and no handshake is run. The
+// Happy Eyeballs race uses it so that only the winning connection is warmed,
+// exactly once, after the race is decided.
+func withTCPPoolBypass(ctx context.Context) context.Context {
+	return context.WithValue(ctx, tcpPoolBypassCtxKey{}, true)
+}
+
+func tcpPoolBypassFromContext(ctx context.Context) bool {
+	bypass, _ := ctx.Value(tcpPoolBypassCtxKey{}).(bool)
+	return bypass
+}
+
 // runWarm applies the handshake and reports the connection to use.
 func runWarm(ctx context.Context, w *tcpWarmHandshake, conn net.Conn) (net.Conn, error) {
 	if w == nil || w.warm == nil {
@@ -418,6 +433,9 @@ func runWarm(ctx context.Context, w *tcpWarmHandshake, conn net.Conn) (net.Conn,
 // dialWithTCPPool returns a TCP connection to dest, preferring an already
 // established one from the warm pool.
 func dialWithTCPPool(ctx context.Context, src net.Address, dest net.Destination, sockopt *SocketConfig, dialFn func(context.Context) (net.Conn, error)) (net.Conn, error) {
+	if tcpPoolBypassFromContext(ctx) {
+		return dialFn(ctx)
+	}
 	warm := tcpWarmHandshakeFromContext(ctx)
 	pool := defaultTCPPool()
 	if pool == nil || dest.Network != net.Network_TCP || (sockopt != nil && len(sockopt.DialerProxy) > 0) {

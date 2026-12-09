@@ -481,3 +481,30 @@ func TestDialWithTCPPoolWarmsBypassPaths(t *testing.T) {
 		t.Fatalf("warmed = %d, want 1", got)
 	}
 }
+
+func TestDialWithTCPPoolBypassSkipsPoolAndWarm(t *testing.T) {
+	d := &pipeDialer{}
+	defer d.closeAll()
+
+	var warmed atomic.Int64
+	warm := func(_ context.Context, conn stdnet.Conn) (stdnet.Conn, error) {
+		warmed.Add(1)
+		return &taggedConn{Conn: conn}, nil
+	}
+	ctx := WithTCPPoolHandshake(context.Background(), "tls", warm)
+	ctx = withTCPPoolBypass(ctx)
+	conn, err := dialWithTCPPool(ctx, nil, net.TCPDestination(net.DomainAddress("example.com"), 443), nil, d.dial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, ok := conn.(*taggedConn); ok {
+		t.Fatal("bypassed connection was warmed; the caller must warm the race winner itself")
+	}
+	if got := warmed.Load(); got != 0 {
+		t.Fatalf("warmed = %d, want 0: the handshake would run twice on the race winner", got)
+	}
+	if got := d.dials.Load(); got != 1 {
+		t.Fatalf("dials = %d, want 1", got)
+	}
+}

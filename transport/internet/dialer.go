@@ -264,12 +264,13 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 			dest.Address = net.IPAddress(ips[dice.Roll(len(ips))])
 			errors.LogInfo(ctx, "replace destination with "+dest.String())
 		} else {
-			conn, err := TcpRaceDial(ctx, src, ips, dest.Port, sockopt, dest.Address.String())
+			// The race settles the TCP connection at the IP level; the pool and
+			// the handshake stay out of it so that only the winning connection
+			// is warmed, once, below.
+			conn, err := TcpRaceDial(withTCPPoolBypass(ctx), src, ips, dest.Port, sockopt, dest.Address.String())
 			if err != nil {
 				return nil, err
 			}
-			// The race dial bypasses the warm pool, so the handshake the caller
-			// asked for still has to run.
 			return runWarm(ctx, tcpWarmHandshakeFromContext(ctx), conn)
 		}
 	}

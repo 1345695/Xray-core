@@ -66,7 +66,7 @@ func dialhttpUpgrade(ctx context.Context, dest net.Destination, streamSettings *
 	if tConfig != nil {
 		tlsConfig := tConfig.GetTLSConfig(tls.WithDestination(dest), tls.WithNextProto("http/1.1"))
 		warm = tls.ClientHandshake(tConfig, tlsConfig)
-		warmKey = tls.ConfigPoolKey(tConfig) + "|httpupgrade"
+		warmKey = tls.ClientHandshakeKey(tConfig, tlsConfig, "httpupgrade")
 	}
 
 	var pconn net.Conn

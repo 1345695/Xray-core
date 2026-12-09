@@ -263,21 +263,49 @@ func GetFingerprint(name string) (fingerprint *utls.ClientHelloID) {
 	return
 }
 
-// ConfigPoolKey returns a stable identifier of a TLS configuration. Connections
-// whose handshake finished under one configuration must not be handed to a
-// client using another one, so the warm pool keys them by this value.
-func ConfigPoolKey(config *Config) string {
+// ClientHandshakeKey returns the pool key of a client handshake. Connections
+// whose handshake finished under one key must not be handed to a client using
+// another one, so the warm pool keys them by this value.
+//
+// Hashing the configuration alone is not enough: several handshake parameters
+// are derived at dial time and may differ between requests carrying the same
+// configuration. The key therefore also covers the effective SNI, the ALPN
+// list, the ECH configuration, the certificate verification state (including
+// per-session MITM rewrites of VerifyPeerCertByName) and a mode discriminator
+// supplied by the transport whose handshake runs differently (for example the
+// WebSocket handshake context).
+func ClientHandshakeKey(config *Config, tlsConfig *tls.Config, mode string) string {
+	h := sha256.New()
 	if config == nil {
-		return ""
-	}
-	raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(config)
-	if err != nil {
+		h.Write([]byte("nil"))
+	} else if raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(config); err == nil {
+		h.Write(raw)
+	} else {
 		// Cannot fingerprint the message: fall back to the instance identity,
 		// which still keeps different configurations apart.
-		return fmt.Sprintf("ptr:%p", config)
+		fmt.Fprintf(h, "ptr:%p", config)
 	}
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:8])
+	fmt.Fprintf(h, "\x00mode:%s\x00sni:%s", mode, tlsConfig.ServerName)
+	for _, protocol := range tlsConfig.NextProtos {
+		fmt.Fprintf(h, "\x00alpn:%s", protocol)
+	}
+	if tlsConfig.InsecureSkipVerify {
+		h.Write([]byte("\x00insecure"))
+	}
+	if len(tlsConfig.EncryptedClientHelloConfigList) > 0 {
+		h.Write([]byte("\x00ech:"))
+		h.Write(tlsConfig.EncryptedClientHelloConfigList)
+	}
+	if r, ok := tlsConfig.Rand.(*RandCarrier); ok {
+		for _, name := range r.VerifyPeerCertByName {
+			fmt.Fprintf(h, "\x00verify:%s", name)
+		}
+		for _, pin := range r.PinnedPeerCertSha256 {
+			h.Write([]byte("\x00pin:"))
+			h.Write(pin)
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)[:16])
 }
 
 // ClientHandshake returns a function that completes a TLS client handshake on

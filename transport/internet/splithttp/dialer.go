@@ -119,7 +119,7 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
 	warmKey := ""
 	if gotlsConfig != nil {
 		warm = tls.ClientHandshake(tlsConfig, gotlsConfig)
-		warmKey = tls.ConfigPoolKey(tlsConfig) + "|splithttp"
+		warmKey = tls.ClientHandshakeKey(tlsConfig, gotlsConfig, "splithttp")
 	}
 
 	dialContext := func(ctxInner context.Context) (net.Conn, error) {
