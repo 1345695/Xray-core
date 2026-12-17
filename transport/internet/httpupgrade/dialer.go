@@ -66,20 +66,10 @@ func dialhttpUpgrade(ctx context.Context, dest net.Destination, streamSettings *
 		handshake = tls.ClientHandshake(tConfig, tlsConfig)
 	}
 
-	var pconn net.Conn
-	var err error
-	if streamSettings.FinalMask != nil {
-		pconn, err = streamSettings.FinalMask.DialTCP(ctx, dest)
-		if err != nil {
-			errors.LogErrorInner(ctx, err, "failed to dial to ", dest)
-			return nil, err
-		}
-	} else {
-		pconn, err = internet.DialSystem(ctx, dest, streamSettings.SocketSettings)
-		if err != nil {
-			errors.LogErrorInner(ctx, err, "failed to dial to ", dest)
-			return nil, err
-		}
+	pconn, err := streamSettings.FinalMask.DialTCP(ctx, dest)
+	if err != nil {
+		errors.LogErrorInner(ctx, err, "failed to dial to ", dest)
+		return nil, err
 	}
 	if handshake != nil {
 		pconn, err = handshake(ctx, pconn)

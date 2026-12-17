@@ -25,7 +25,7 @@ func TestDialEarlyDataUsesReferer(t *testing.T) {
 	listen, err := ListenWS(context.Background(), net.LocalHostIP, listenPort, &internet.MemoryStreamConfig{
 		ProtocolName:     "websocket",
 		ProtocolSettings: &Config{Path: "ws"},
-	}, func(conn stat.Connection) {
+	}, func(_ context.Context, conn stat.Connection) {
 		go func() {
 			defer conn.Close()
 			var b [1024]byte
@@ -75,7 +75,7 @@ func TestServerAcceptsSubprotocolEarlyData(t *testing.T) {
 	listen, err := ListenWS(context.Background(), net.LocalHostIP, listenPort, &internet.MemoryStreamConfig{
 		ProtocolName:     "websocket",
 		ProtocolSettings: &Config{Path: "ws"},
-	}, func(conn stat.Connection) {
+	}, func(_ context.Context, conn stat.Connection) {
 		go func() {
 			defer conn.Close()
 			var b [1024]byte
