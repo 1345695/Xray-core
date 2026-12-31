@@ -3,14 +3,13 @@ package websocket_test
 import (
 	"context"
 	"encoding/base64"
-	stdnet "net"
 	"net/http"
 	"testing"
 	"time"
 
+	gorillawebsocket "github.com/gorilla/websocket"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/common/websocket"
 	"github.com/xtls/xray-core/testing/servers/tcp"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
@@ -93,14 +92,14 @@ func TestServerAcceptsSubprotocolEarlyData(t *testing.T) {
 	defer listen.Close()
 
 	protocol := base64.RawURLEncoding.EncodeToString(earlyData)
-	raw, err := stdnet.Dial("tcp", "localhost:"+listenPort.String())
-	common.Must(err)
 	header := http.Header{}
-	header.Set("Host", "localhost:"+listenPort.String())
 	header.Set("Sec-WebSocket-Protocol", protocol)
-	conn, err := websocket.Client(context.Background(), raw, "/ws", header)
+	conn, _, err := gorillawebsocket.DefaultDialer.Dial("ws://localhost:"+listenPort.String()+"/ws", header)
 	common.Must(err)
 	defer conn.Close()
+	if got := conn.Subprotocol(); got != protocol {
+		t.Fatalf("unexpected subprotocol: got %q want %q", got, protocol)
+	}
 
 	select {
 	case got := <-readCh:

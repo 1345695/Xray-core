@@ -17,9 +17,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/xtls/xray-core/common"
 	xnet "github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/common/websocket"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	itls "github.com/xtls/xray-core/transport/internet/tls"
@@ -55,20 +55,20 @@ func startTLSWSServer(t *testing.T, handshakes *atomic.Int64) (xnet.Port, []byte
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	common.Must(err)
 
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/wss", func(w http.ResponseWriter, r *http.Request) {
-		c, err := websocket.Upgrade(w, r, "")
+		c, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
 		}
 		defer c.Close()
-		b := make([]byte, 4096)
 		for {
-			n, err := c.Read(b)
+			mt, msg, err := c.ReadMessage()
 			if err != nil {
 				return
 			}
-			if _, err := c.Write(b[:n]); err != nil {
+			if err := c.WriteMessage(mt, msg); err != nil {
 				return
 			}
 		}
