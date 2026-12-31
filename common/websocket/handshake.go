@@ -49,15 +49,16 @@ func Client(ctx context.Context, conn net.Conn, path string, header http.Header)
 	header.Set("Upgrade", "websocket")
 	header.Set("Sec-WebSocket-Version", "13")
 	header.Set("Sec-WebSocket-Key", key)
-	order, extensions := chromiumOrder, "permessage-deflate; client_max_window_bits"
+	order := chromiumOrder
 	userAgent := header.Get("User-Agent")
 	firefox := strings.Contains(userAgent, "Firefox/")
 	if firefox {
-		order, extensions = firefoxOrder, "permessage-deflate"
+		order = firefoxOrder
 	} else if strings.Contains(userAgent, "Safari/") && !strings.Contains(userAgent, "Chrome/") {
-		order, extensions = safariOrder, "permessage-deflate"
+		order = safariOrder
 	}
-	header.Set("Sec-WebSocket-Extensions", extensions)
+	// permessage-deflate is not offered: servers that support it then compress
+	// the download stream, which can cap throughput far below the link speed.
 	if _, err := conn.Write(request(u.RequestURI(), header, order)); err != nil {
 		return nil, err
 	}

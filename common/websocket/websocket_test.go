@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"compress/flate"
+	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -17,6 +19,9 @@ import (
 
 func TestEcho(t *testing.T) {
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Sec-WebSocket-Extensions") != "" {
+			t.Error("client offered extensions")
+		}
 		c, err := Upgrade(w, r, "")
 		if err != nil {
 			t.Error(err)
@@ -82,5 +87,157 @@ func TestCompressedMessages(t *testing.T) {
 	got := make([]byte, 2*len(text)+5)
 	if _, err := io.ReadFull(c, got); err != nil || string(got) != text+text+"plain" {
 		t.Error(err)
+	}
+}
+
+// readFrames discards total payload bytes of frames from r and returns the
+// payload size of each, checking that every frame is final and has op.
+func readFrames(r *bufio.Reader, total int, op byte) ([]int, error) {
+	var sizes []int
+	for got := 0; got < total; {
+		h := make([]byte, 2)
+		if _, err := io.ReadFull(r, h); err != nil {
+			return nil, err
+		}
+		if h[0]&finBit == 0 || h[0]&0xf != op {
+			return nil, fmt.Errorf("unexpected frame header %x", h[0])
+		}
+		n := uint64(h[1] &^ maskBit)
+		switch n {
+		case 126:
+			var ext [2]byte
+			if _, err := io.ReadFull(r, ext[:]); err != nil {
+				return nil, err
+			}
+			n = uint64(binary.BigEndian.Uint16(ext[:]))
+		case 127:
+			var ext [8]byte
+			if _, err := io.ReadFull(r, ext[:]); err != nil {
+				return nil, err
+			}
+			n = binary.BigEndian.Uint64(ext[:])
+		}
+		if h[1]&maskBit != 0 {
+			var key [4]byte
+			if _, err := io.ReadFull(r, key[:]); err != nil {
+				return nil, err
+			}
+		}
+		if _, err := io.CopyN(io.Discard, r, int64(n)); err != nil {
+			return nil, err
+		}
+		sizes = append(sizes, int(n))
+		got += int(n)
+	}
+	return sizes, nil
+}
+
+func TestFrameSizes(t *testing.T) {
+	payload := make([]byte, 100<<10)
+	for i := range payload {
+		payload[i] = byte(i)
+	}
+	third := len(payload) / 3
+	for _, tc := range []struct {
+		name   string
+		client bool
+		limit  int
+	}{
+		{"client", true, clientFrameSize},
+		{"server", false, serverFrameSize},
+	} {
+		for _, write := range []struct {
+			name string
+			op   byte
+			fn   func(*Conn, []byte) error
+		}{
+			{"Write", opBinary, func(c *Conn, b []byte) error {
+				_, err := c.Write(b)
+				return err
+			}},
+			{"WriteMultiBuffer", opBinary, func(c *Conn, b []byte) error {
+				return c.WriteMultiBuffer(buf.MultiBuffer{
+					buf.FromBytes(b[:third]),
+					buf.FromBytes(b[third : 2*third]),
+					buf.FromBytes(b[2*third:]),
+				})
+			}},
+			{"WriteText", opText, func(c *Conn, b []byte) error {
+				return c.WriteText(b)
+			}},
+		} {
+			t.Run(tc.name+"/"+write.name, func(t *testing.T) {
+				conn, peer := net.Pipe()
+				defer conn.Close()
+				defer peer.Close()
+				c := newConn(conn, bufio.NewReader(conn), tc.client, false)
+				peer.SetDeadline(time.Now().Add(5 * time.Second))
+
+				sizesCh := make(chan []int, 1)
+				errCh := make(chan error, 1)
+				go func() {
+					sizes, err := readFrames(bufio.NewReader(peer), len(payload), write.op)
+					if err != nil {
+						errCh <- err
+						return
+					}
+					sizesCh <- sizes
+				}()
+
+				if err := write.fn(c, payload); err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case sizes := <-sizesCh:
+					total, largest := 0, 0
+					for _, size := range sizes {
+						if size > tc.limit {
+							t.Fatalf("frame of %d bytes exceeds limit %d", size, tc.limit)
+						}
+						if size > largest {
+							largest = size
+						}
+						total += size
+					}
+					if total != len(payload) {
+						t.Fatalf("sent %d bytes in frames, want %d", total, len(payload))
+					}
+					if want := min(tc.limit, len(payload)); largest != want {
+						t.Fatalf("largest frame is %d bytes, want %d", largest, want)
+					}
+				case err := <-errCh:
+					t.Fatal(err)
+				case <-time.After(5 * time.Second):
+					t.Fatal("timed out waiting for frames")
+				}
+			})
+		}
+	}
+}
+
+type recordingConn struct {
+	net.Conn
+	writes []int
+}
+
+func (c *recordingConn) Write(b []byte) (int, error) {
+	c.writes = append(c.writes, len(b))
+	return len(b), nil
+}
+
+func TestClientFrameFitsTLSRecord(t *testing.T) {
+	rec := &recordingConn{}
+	c := newConn(rec, nil, true, false)
+	c.maxFrame = tlsRecordSize
+	if _, err := c.Write(make([]byte, 3*clientFrameSize)); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.writes) != 3 {
+		t.Fatalf("got %d writes, want 3", len(rec.writes))
+	}
+	for i, n := range rec.writes {
+		if n != tlsRecordSize {
+			t.Fatalf("write %d is %d bytes, want one full TLS record (%d bytes)", i, n, tlsRecordSize)
+		}
 	}
 }

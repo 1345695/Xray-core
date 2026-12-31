@@ -34,6 +34,13 @@ const (
 	readBufferSize  = 16 << 10 // one TLS record, and what the caller reads into
 	writeBufferSize = 32 << 10
 	tlsRecordSize   = 16 << 10
+
+	// A client keeps each upstream frame within one TLS record: a masked frame
+	// with a 16-bit length header takes 8 bytes (FIN/opcode, length, mask key),
+	// leaving 16376 bytes for its payload. A server may send frames of up to
+	// 64 KiB, as Chrome cuts longer messages into frames.
+	clientFrameSize = tlsRecordSize - 8
+	serverFrameSize = 64 << 10
 )
 
 // Conn is a stream of bytes in the binary and text messages of a WebSocket connection.
@@ -220,27 +227,55 @@ func (m message) Read(b []byte) (int, error) {
 	return m.readPayload(b)
 }
 
-// Write sends b as one binary message.
+// frameSize is the largest payload of one binary or text message: a client
+// keeps its upstream frames within one TLS record (header included), a server
+// may send up to 64 KiB.
+func (c *Conn) frameSize() int {
+	if c.client {
+		return clientFrameSize
+	}
+	return serverFrameSize
+}
+
+// Write sends b in binary messages of at most the connection's frame size.
 func (c *Conn) Write(b []byte) (int, error) {
-	if _, err := c.writeFrame(opBinary, buf.MultiBuffer{buf.FromBytes(b)}, len(b)); err != nil {
+	if len(b) == 0 {
+		_, err := c.writeFrame(opBinary, buf.MultiBuffer{buf.FromBytes(b)}, 0)
+		return 0, err
+	}
+	mb := buf.MultiBuffer{buf.FromBytes(b)}
+	var err error
+	for err == nil && !mb.IsEmpty() {
+		mb, err = c.writeFrame(opBinary, mb, c.frameSize())
+	}
+	if err != nil {
 		return 0, err
 	}
 	return len(b), nil
 }
 
-// WriteMultiBuffer sends mb in binary messages of up to 64 KiB, Chrome cuts longer ones into frames.
+// WriteMultiBuffer sends mb in binary messages of at most the connection's
+// frame size: one TLS record upstream for a client, 64 KiB for a server.
 func (c *Conn) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	var err error
 	for err == nil && !mb.IsEmpty() {
-		mb, err = c.writeFrame(opBinary, mb, 64<<10)
+		mb, err = c.writeFrame(opBinary, mb, c.frameSize())
 	}
 	buf.ReleaseMulti(mb)
 	return err
 }
 
-// WriteText sends b as one text message.
+// WriteText sends b in text messages of at most the connection's frame size.
 func (c *Conn) WriteText(b []byte) error {
-	_, err := c.writeFrame(opText, buf.MultiBuffer{buf.FromBytes(b)}, len(b))
+	if len(b) == 0 {
+		_, err := c.writeFrame(opText, buf.MultiBuffer{buf.FromBytes(b)}, 0)
+		return err
+	}
+	mb := buf.MultiBuffer{buf.FromBytes(b)}
+	var err error
+	for err == nil && !mb.IsEmpty() {
+		mb, err = c.writeFrame(opText, mb, c.frameSize())
+	}
 	return err
 }
 
